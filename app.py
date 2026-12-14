@@ -10,7 +10,9 @@ import tempfile
 import cv2
 from flask import Flask, render_template_string, request
 
-from drs_engine import analyze
+import traceback
+
+from drs_engine import analyze, _inconclusive
 
 app = Flask(__name__)
 
@@ -164,7 +166,12 @@ def analyze_route():
             stump_frac = float(request.form.get("stump_x", "0.5"))
         except (TypeError, ValueError):
             stump_frac = 0.5
-        result = analyze(tmp, stump_frac=stump_frac)
+        try:
+            result = analyze(tmp, stump_frac=stump_frac)
+        except Exception:
+            traceback.print_exc()   # shows in Render logs for debugging
+            result = _inconclusive("Couldn't process this clip — try a shorter, "
+                                   "clearer video of just the delivery.")
     finally:
         try:
             os.remove(tmp)

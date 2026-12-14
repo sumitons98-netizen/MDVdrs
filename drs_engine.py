@@ -1,23 +1,22 @@
 """ReviewEye DRS engine — classical computer vision, no ML, CPU-only.
 
-Pipeline
---------
-1. Read frames (hard-capped so a free tier can't be swamped).
-2. Auto-detect the DELIVERY WINDOW: the ball is in flight for only ~0.5-0.7s,
-   so we find the short burst of strong motion and process only that slice.
-   This keeps processing time flat regardless of how long the upload is.
-3. Detect the ball per frame via background subtraction + shape filtering.
-4. Fit the tracked points and project the path to the stump zone.
-5. Return a verdict, a confidence, and an annotated frame (as base64, so
-   nothing is written to disk — the whole app is process-and-discard).
+Memory-bounded pipeline (fits a 512 MB free tier)
+-------------------------------------------------
+1. SCAN pass: stream the whole video one frame at a time, keeping only a tiny
+   grayscale thumbnail of the *previous* frame to measure motion. We store just
+   a list of motion scores — never the frames — so memory stays flat no matter
+   how long or how large the clip is.
+2. Find the DELIVERY WINDOW: the ball is in flight for only ~0.5-0.7s, so we
+   take the short burst of strongest motion (length-capped).
+3. LOAD pass: re-read the video and keep ONLY the window's frames, downscaled.
+   That's a few dozen small frames at most.
+4. Detect the ball per frame (background subtraction + shape filtering),
+   fit its line, and project to the calibrated stump position.
 
-IMPORTANT / honest limits
--------------------------
-This is a *2D monocular approximation*. A single normal-speed camera loses
-depth, so "hitting the stumps" is inferred from the ball's line in the frame,
-not a true 3D Hawk-Eye reconstruction. When the ball can't be tracked
-reliably, the engine returns an INCONCLUSIVE result instead of inventing a
-decision — that honesty is deliberate.
+Honest limit: this is a 2D monocular approximation — depth is lost with one
+camera, so "hitting the stumps" is inferred from the ball's line, not a true 3D
+Hawk-Eye reconstruction. If the ball can't be tracked, it returns INCONCLUSIVE
+rather than inventing a verdict.
 """
 
 import base64
@@ -25,12 +24,14 @@ import base64
 import cv2
 import numpy as np
 
-# --- tunables (kept conservative for free CPU) -----------------------------
-PROC_WIDTH = 480          # downscale width for all processing
-MAX_FRAMES = 650          # absolute cap (~20s at 32fps) regardless of input
-WINDOW_PAD = 4            # frames of padding around the detected motion peak
+# --- tunables (conservative for a 512 MB / 0.1 CPU free tier) --------------
+PROC_WIDTH = 360          # width of frames kept for detection
+MOTION_WIDTH = 160        # width of thumbnails used only for motion scan
+MAX_SCAN_FRAMES = 1500    # safety cap on frames scanned (~25s at 60fps)
+MAX_WINDOW_FRAMES = 45    # cap on frames kept in memory for detection
+WINDOW_PAD = 3            # frames of padding around the motion burst
 MIN_TRACK_POINTS = 6      # fewer good detections than this -> inconclusive
-STUMP_ZONE_FRAC = 0.14    # stump width as a fraction of frame width (MVP)
+STUMP_ZONE_FRAC = 0.14    # stump width as a fraction of frame width
 
 
 def _inconclusive(reason):
@@ -45,39 +46,64 @@ def _inconclusive(reason):
     }
 
 
-def _read_frames(video_path):
-    cap = cv2.VideoCapture(video_path)
+def _scan_motion(path):
+    """Pass 1: stream the video, return per-frame motion scores (no frames kept)."""
+    cap = cv2.VideoCapture(path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    frames = []
-    while len(frames) < MAX_FRAMES:
+    scores, prev, n = [], None, 0
+    while n < MAX_SCAN_FRAMES:
         ok, f = cap.read()
         if not ok:
             break
-        scale = PROC_WIDTH / f.shape[1]
-        if scale < 1.0:
-            f = cv2.resize(f, (PROC_WIDTH, int(f.shape[0] * scale)))
-        frames.append(f)
+        g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+        sh = max(1, int(g.shape[0] * MOTION_WIDTH / g.shape[1]))
+        small = cv2.resize(g, (MOTION_WIDTH, sh))
+        if prev is not None:
+            scores.append(float(cv2.absdiff(small, prev).mean()))
+        prev = small
+        n += 1
     cap.release()
-    return frames, float(fps)
+    return scores, float(fps), n
 
 
-def _delivery_window(gray):
-    """Return (start, end) frame indices of the strongest motion burst."""
-    motion = np.array(
-        [cv2.absdiff(gray[i], gray[i - 1]).mean() for i in range(1, len(gray))]
-    )
-    if motion.max() <= 0:
-        return 0, len(gray)
-    peak = int(motion.argmax()) + 1
-    thresh = max(motion.mean() + motion.std(), motion.max() * 0.35)
-    start, end = peak, peak
-    while start > 1 and motion[start - 1] > thresh:
-        start -= 1
-    while end < len(motion) and motion[end] > thresh:
-        end += 1
-    start = max(0, start - WINDOW_PAD)
-    end = min(len(gray), end + WINDOW_PAD)
+def _window_from_scores(scores, nframes):
+    """Frame range [start, end) of the strongest motion burst, length-capped."""
+    m = np.asarray(scores, dtype=np.float64)
+    if m.size == 0 or m.max() <= 0:
+        c = nframes // 2                      # fallback: middle chunk
+        return max(0, c - MAX_WINDOW_FRAMES // 2), min(nframes, c + MAX_WINDOW_FRAMES // 2)
+    peak = int(m.argmax())                    # motion between frame `peak` and `peak`+1
+    thr = max(m.mean() + m.std(), m.max() * 0.35)
+    s = e = peak
+    while s > 0 and m[s - 1] > thr:
+        s -= 1
+    while e < m.size - 1 and m[e + 1] > thr:
+        e += 1
+    start = max(0, s - WINDOW_PAD)
+    end = min(nframes, e + 2 + WINDOW_PAD)    # +1 (score->frame) +1 (exclusive)
+    if end - start > MAX_WINDOW_FRAMES:       # clamp around the peak
+        c = peak + 1
+        start = max(0, c - MAX_WINDOW_FRAMES // 2)
+        end = min(nframes, start + MAX_WINDOW_FRAMES)
     return start, end
+
+
+def _read_window(path, start, end):
+    """Pass 2: keep only frames in [start, end), downscaled to PROC_WIDTH."""
+    cap = cv2.VideoCapture(path)
+    frames, idx = [], 0
+    while idx < end:
+        ok, f = cap.read()
+        if not ok:
+            break
+        if idx >= start:
+            scale = PROC_WIDTH / f.shape[1]
+            if scale < 1.0:
+                f = cv2.resize(f, (PROC_WIDTH, int(f.shape[0] * scale)))
+            frames.append(f)
+        idx += 1
+    cap.release()
+    return frames
 
 
 def _detect_ball(fgmask, frame_area):
@@ -86,13 +112,12 @@ def _detect_ball(fgmask, frame_area):
     best, best_score = None, 0.0
     for c in cnts:
         area = cv2.contourArea(c)
-        # ball is small but not noise: ~0.002%..1.5% of the frame
         if area < frame_area * 2e-5 or area > frame_area * 1.5e-2:
             continue
         perim = cv2.arcLength(c, True)
         if perim <= 0:
             continue
-        circularity = 4 * np.pi * area / (perim * perim)   # 1.0 == perfect circle
+        circularity = 4 * np.pi * area / (perim * perim)
         if circularity < 0.55:
             continue
         (x, y), r = cv2.minEnclosingCircle(c)
@@ -103,28 +128,28 @@ def _detect_ball(fgmask, frame_area):
 
 
 def analyze(video_path, stump_frac=0.5):
-    """stump_frac: horizontal position of the stumps as a fraction of frame
-    width (0=left edge, 1=right edge). Defaults to mid-frame if not calibrated."""
+    """stump_frac: horizontal stump position as a fraction of frame width
+    (0=left, 1=right). Defaults to mid-frame if not calibrated."""
     stump_frac = min(0.95, max(0.05, float(stump_frac)))
-    frames, fps = _read_frames(video_path)
-    if len(frames) < 8:
-        return _inconclusive("Couldn't read enough frames — is it a valid video?")
 
-    duration = len(frames) / fps
-    gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
-    start, end = _delivery_window(gray)
-    seg = frames[start:end]
-    seg_gray = gray[start:end]
+    scores, fps, nframes = _scan_motion(video_path)
+    if nframes < 8:
+        return _inconclusive("Couldn't read enough frames — is it a valid video?")
+    duration = nframes / fps
+
+    start, end = _window_from_scores(scores, nframes)
+    seg = _read_window(video_path, start, end)
     if len(seg) < 6:
         return _inconclusive("No clear delivery motion found in the clip.")
 
+    seg_gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in seg]
     h, w = seg[0].shape[:2]
     frame_area = float(h * w)
 
-    # Static background = median of the window (bowler/ball move, pitch doesn't).
+    # Static background = median of the window (ball/bowler move, pitch doesn't).
     background = np.median(np.stack(seg_gray), axis=0).astype(np.uint8)
 
-    track = []  # (frame_index_in_seg, x, y, r)
+    track = []
     for i, g in enumerate(seg_gray):
         diff = cv2.absdiff(g, background)
         _, mask = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
@@ -141,20 +166,15 @@ def analyze(video_path, stump_frac=0.5):
         )
 
     pts = np.array([(t[1], t[2]) for t in track])
-    xs, ys = pts[:, 0], pts[:, 1]
-
-    # Keep only points moving consistently downfield (reject jitter/outliers).
     order = np.argsort([t[0] for t in track])
-    xs, ys = xs[order], ys[order]
+    xs, ys = pts[order, 0], pts[order, 1]
 
-    # Fit the horizontal line of the ball vs. its progress, then extend it to the
-    # batsman's end (bottom of frame). Line, not depth — the monocular limit.
     prog = np.linspace(0, 1, len(xs))
-    xa, xb = np.polyfit(prog, xs, 1)          # x as a function of progress
+    xa, xb = np.polyfit(prog, xs, 1)
     residual = float(np.std(xs - (xa * prog + xb)))
 
-    proj_x = xa * 1.15 + xb                    # project a little past the last point
-    stump_center = w * stump_frac              # user-calibrated stump position
+    proj_x = xa * 1.15 + xb
+    stump_center = w * stump_frac
     half_zone = w * STUMP_ZONE_FRAC / 2.0
 
     if abs(proj_x - stump_center) <= half_zone:
@@ -164,7 +184,6 @@ def analyze(video_path, stump_frac=0.5):
     else:
         decision, line = "MISSING", "Projected to miss — leg side"
 
-    # Confidence: more tracked points + a cleaner line fit => higher.
     pts_conf = min(1.0, len(track) / 14.0)
     fit_conf = max(0.0, 1.0 - residual / (w * 0.08))
     confidence = round(0.2 + 0.8 * (0.5 * pts_conf + 0.5 * fit_conf), 2)
@@ -187,16 +206,13 @@ def analyze(video_path, stump_frac=0.5):
 
 def _annotate(frame, xs, ys, proj_x, stump_center, half_zone, decision):
     h, w = frame.shape[:2]
-    # stump zone
     cv2.rectangle(frame, (int(stump_center - half_zone), 0),
                   (int(stump_center + half_zone), h - 1), (80, 80, 80), 1)
-    # tracked path
     for i in range(1, len(xs)):
         cv2.line(frame, (int(xs[i - 1]), int(ys[i - 1])),
                  (int(xs[i]), int(ys[i])), (0, 220, 255), 2)
     for x, y in zip(xs, ys):
         cv2.circle(frame, (int(x), int(y)), 3, (0, 160, 255), -1)
-    # projection to the stump line
     cv2.line(frame, (int(xs[-1]), int(ys[-1])), (int(proj_x), h - 1),
              (0, 255, 0) if decision == "HITTING" else (0, 0, 255), 2)
     color = (0, 200, 0) if decision == "HITTING" else (0, 0, 220)
