@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block content %}
+<a class="muted" href="{{ url_for('index') }}">&larr; Analyse another clip</a>
+
+{% if r.status == 'done' %}
+<div class="verdict {{ 'hit' if r.decision == 'HITTING' else 'miss' }}">
+  {{ r.decision }}
+  <span class="sub">{{ r.line }}</span>
+  <span class="conf">confidence {{ (r.confidence * 100) | round }}%</span>
+</div>
+
+{% if r.annotated_b64 %}
+<img class="annotated" src="data:image/jpeg;base64,{{ r.annotated_b64 }}" alt="Tracked ball path and projection">
+{% endif %}
+
+<ul class="facts">
+  <li><span>Ball tracked across</span><strong>{{ r.n_points }} frames</strong></li>
+  <li><span>Clip</span><strong>{{ r.duration }}s @ {{ r.fps }} fps</strong></li>
+</ul>
+<p class="muted small">2D monocular estimate — the stump line is approximated from the ball's path, not a full 3D reconstruction. Treat it as an indicator, not an official DRS call.</p>
+
+{% else %}
+<div class="verdict inconclusive">
+  INCONCLUSIVE
+  <span class="sub">{{ r.reason }}</span>
+</div>
+<p class="muted">Tip: a steadier clip framed behind the wicket, showing the ball clearly from release to impact, tracks best.</p>
+{% endif %}
+{% endblock %}

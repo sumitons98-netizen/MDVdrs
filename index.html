@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <h1>Is it hitting the stumps?</h1>
+  <p class="lede">Upload a short clip of the delivery. ReviewEye tracks the ball and gives you the call — no sign-up, nothing saved.</p>
+</section>
+
+{% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+
+<form class="uploader" method="post" action="{{ url_for('analyze_route') }}" enctype="multipart/form-data">
+  <input type="file" name="video" accept="video/*" required>
+  <button class="btn" type="submit">Get the DRS call</button>
+  <p class="muted small">Normal-speed video is fine · up to {{ max_seconds }}s · max {{ max_mb }} MB · just the delivery works best.</p>
+</form>
+
+<section class="how">
+  <div><strong>1 · Trim</strong><span>Clip just the delivery — run-up to impact.</span></div>
+  <div><strong>2 · Upload</strong><span>Any normal phone or broadcast clip.</span></div>
+  <div><strong>3 · Review</strong><span>Tracked path, projected line, verdict.</span></div>
+</section>
+{% endblock %}
