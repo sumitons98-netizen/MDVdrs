@@ -102,7 +102,10 @@ def _detect_ball(fgmask, frame_area):
     return best
 
 
-def analyze(video_path):
+def analyze(video_path, stump_frac=0.5):
+    """stump_frac: horizontal position of the stumps as a fraction of frame
+    width (0=left edge, 1=right edge). Defaults to mid-frame if not calibrated."""
+    stump_frac = min(0.95, max(0.05, float(stump_frac)))
     frames, fps = _read_frames(video_path)
     if len(frames) < 8:
         return _inconclusive("Couldn't read enough frames — is it a valid video?")
@@ -151,7 +154,7 @@ def analyze(video_path):
     residual = float(np.std(xs - (xa * prog + xb)))
 
     proj_x = xa * 1.15 + xb                    # project a little past the last point
-    stump_center = w / 2.0                     # MVP assumption: stumps mid-frame
+    stump_center = w * stump_frac              # user-calibrated stump position
     half_zone = w * STUMP_ZONE_FRAC / 2.0
 
     if abs(proj_x - stump_center) <= half_zone:

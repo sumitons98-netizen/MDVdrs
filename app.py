@@ -68,9 +68,31 @@ INDEX_BODY = """
 <p class="lede">Upload a short clip of the delivery. ReviewEye tracks the ball and gives you the call — no sign-up, nothing saved.</p></section>
 {% if error %}<div class="flash">{{ error }}</div>{% endif %}
 <form class="uploader" method="post" action="{{ url_for('analyze_route') }}" enctype="multipart/form-data">
-<input type="file" name="video" accept="video/*" required>
-<button class="btn" type="submit">Get the DRS call</button>
+<input type="file" id="videofile" name="video" accept="video/*" required>
+<div id="calib" style="display:none;margin-top:14px">
+  <p class="muted small" style="margin:0 0 8px">Scrub to the moment the ball reaches the stumps, then slide the green line onto the stumps.</p>
+  <div id="pvwrap" style="position:relative;max-width:100%;margin:0 auto">
+    <video id="preview" playsinline controls muted style="width:100%;border-radius:10px;display:block"></video>
+    <div id="stumpline" style="position:absolute;top:0;bottom:0;left:50%;width:2px;background:#19c37d;box-shadow:0 0 6px #19c37d;pointer-events:none"></div>
+  </div>
+  <input type="range" id="stumpslider" min="0" max="100" value="50" style="width:100%;margin-top:12px">
+  <p class="muted small" style="margin:4px 0 0">Stump line position</p>
+</div>
+<input type="hidden" name="stump_x" id="stump_x" value="0.5">
+<button class="btn" type="submit" style="margin-top:14px">Get the DRS call</button>
 <p class="muted small">Normal-speed video is fine · up to {{ max_seconds }}s · max {{ max_mb }} MB · just the delivery works best.</p></form>
+<script>
+(function(){
+  var f=document.getElementById('videofile'),c=document.getElementById('calib'),
+      v=document.getElementById('preview'),s=document.getElementById('stumpslider'),
+      line=document.getElementById('stumpline'),hid=document.getElementById('stump_x');
+  function place(){var p=s.value/100;line.style.left=(p*100)+'%';hid.value=p.toFixed(3);}
+  f.addEventListener('change',function(){
+    if(f.files&&f.files[0]){v.src=URL.createObjectURL(f.files[0]);c.style.display='block';place();}
+  });
+  s.addEventListener('input',place);
+})();
+</script>
 <section class="how">
 <div><strong>1 · Trim</strong><span>Clip just the delivery — run-up to impact.</span></div>
 <div><strong>2 · Upload</strong><span>Any normal phone or broadcast clip.</span></div>
@@ -138,7 +160,11 @@ def analyze_route():
         if dur > MAX_SECONDS + 1:
             return _index(f"Clip is {dur:.0f}s — please trim to {MAX_SECONDS}s or less "
                           "(just the delivery).", 400)
-        result = analyze(tmp)
+        try:
+            stump_frac = float(request.form.get("stump_x", "0.5"))
+        except (TypeError, ValueError):
+            stump_frac = 0.5
+        result = analyze(tmp, stump_frac=stump_frac)
     finally:
         try:
             os.remove(tmp)
