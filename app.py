@@ -16,8 +16,8 @@ from drs_engine import analyze, _inconclusive
 
 app = Flask(__name__)
 
-MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "40"))
-MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "20"))
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "60"))
+MAX_SECONDS = int(os.environ.get("MAX_SECONDS", "15"))
 ALLOWED = {"mp4", "mov", "avi", "mkv", "webm"}
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 
